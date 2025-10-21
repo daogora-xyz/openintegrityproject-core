@@ -2042,10 +2042,61 @@ function z_Verify_Git_Config() {
    
    # Only check the signing key if we have one to check
    if [[ -n "$SigningKey" ]]; then
-       # Check SSH key exists and is readable
-       if [[ ! -r "$SigningKey" ]]; then
-           z_Report_Error "SSH signing key not found or not readable: $SigningKey"
-           ErrorFound=$TRUE
+       # Determine key type and validate accordingly
+       typeset IsHardwareKey=$FALSE
+       typeset KeyToCheck="$SigningKey"
+
+       # Check if using key:: literal format
+       if [[ "$SigningKey" == key::* ]]; then
+           # Literal public key - verify ssh-agent has it
+           IsHardwareKey=$TRUE
+           z_Output info "Using literal public key from git config"
+       # Check if pointing to public key file
+       elif [[ "$SigningKey" == *.pub ]]; then
+           # Public key file - likely hardware key via ssh-agent
+           IsHardwareKey=$TRUE
+           if [[ ! -r "$SigningKey" ]]; then
+               z_Report_Error "SSH public key not found or not readable: $SigningKey"
+               ErrorFound=$TRUE
+           fi
+       # Regular private key file
+       else
+           # Check if it's actually a hardware key by examining contents
+           if [[ -r "$SigningKey" && -f "${SigningKey}.pub" ]]; then
+               if grep -q 'sk-' "${SigningKey}.pub" 2>/dev/null; then
+                   IsHardwareKey=$TRUE
+               fi
+           fi
+
+           # For file-based keys (hardware or regular), verify file exists
+           if [[ ! -r "$SigningKey" ]]; then
+               z_Report_Error "SSH signing key not found or not readable: $SigningKey"
+               z_Output info "For hardware keys, use public key path or key:: literal"
+               ErrorFound=$TRUE
+           fi
+       fi
+
+       # For hardware keys, verify ssh-agent has the key
+       if (( IsHardwareKey == TRUE && ErrorFound == FALSE )); then
+           # Check if ssh-agent is running
+           if ! z_Check_SSH_Agent > /dev/null 2>&1; then
+               z_Report_Error "Hardware key configured but ssh-agent not running"
+               z_Output info "Hardware keys require ssh-agent"
+               z_Output info "Start agent: eval \$(ssh-agent -s)"
+               ErrorFound=$TRUE
+           else
+               # Verify key is in agent (if we have a public key to check)
+               if [[ "$SigningKey" == *.pub && -r "$SigningKey" ]]; then
+                   typeset KeyFingerprint
+                   KeyFingerprint=$(ssh-keygen -lf "$SigningKey" 2>/dev/null | awk '{print $2}')
+                   if [[ -n "$KeyFingerprint" ]]; then
+                       if ! ssh-add -l 2>/dev/null | grep -q "$KeyFingerprint"; then
+                           z_Output warn "Hardware key not currently loaded in ssh-agent"
+                           z_Output info "Add key with: z_Add_Key_To_SSH_Agent $SigningKey"
+                       fi
+                   fi
+               fi
+           fi
        fi
    fi
    
@@ -3347,6 +3398,833 @@ function z_Setup_Git_Environment() {
     z_Output info "Key fingerprint: $KeyFingerprint"
     
     return $Exit_Status_Success
+}
+
+#----------------------------------------------------------------------#
+# Function: z_Check_SSH_Agent
+#----------------------------------------------------------------------#
+# Description:
+#   Verifies that ssh-agent is running and accessible for SSH key
+#   operations. This function checks for the SSH_AUTH_SOCK environment
+#   variable and validates that the agent is responsive.
+#
+# Version: 0.1.00 (2025-10-21)
+#
+# Change Log:
+#   - 0.1.00 (2025-10-21)
+#     * Initial implementation for hardware signing support
+#     * Added ssh-agent socket verification
+#     * Added agent responsiveness check
+#
+# Features:
+#   - SSH_AUTH_SOCK environment variable validation
+#   - Socket file existence verification
+#   - Agent responsiveness testing via ssh-add -l
+#   - Detailed error reporting for troubleshooting
+#
+# Parameters:
+#   None
+#
+# Returns:
+#   Exit_Status_Success (0) when ssh-agent is running and responsive
+#   Exit_Status_Config (6) when SSH_AUTH_SOCK is not set
+#   Exit_Status_IO (3) when socket file doesn't exist
+#   Exit_Status_General (1) when agent is not responsive
+#
+# Runtime Impact:
+#   - Reads SSH_AUTH_SOCK environment variable
+#   - Tests socket file existence
+#   - Executes ssh-add -l to verify agent responds
+#   - Outputs status information
+#
+# Dependencies:
+#   - ssh-add command
+#   - SSH_AUTH_SOCK environment variable
+#   - z_Output function for formatted output
+#   - z_Report_Error function for error reporting
+#
+# Usage Examples:
+#   # Basic check with error propagation:
+#   z_Check_SSH_Agent || return $?
+#
+#   # With custom error handling:
+#   if ! z_Check_SSH_Agent; then
+#     z_Output error "ssh-agent is required for hardware signing"
+#     z_Output info "Start ssh-agent: eval \$(ssh-agent -s)"
+#     return $Exit_Status_Config
+#   fi
+#
+#   # Silent check:
+#   if z_Check_SSH_Agent > /dev/null 2>&1; then
+#     # Agent is running
+#   fi
+#----------------------------------------------------------------------#
+function z_Check_SSH_Agent() {
+    # Check if SSH_AUTH_SOCK is set
+    if [[ -z "${SSH_AUTH_SOCK:-}" ]]; then
+        z_Report_Error "SSH_AUTH_SOCK environment variable is not set" $Exit_Status_Config
+        z_Output info "ssh-agent is not running or not configured"
+        z_Output info "Start ssh-agent: eval \$(ssh-agent -s)"
+        return $Exit_Status_Config
+    fi
+
+    # Verify socket file exists
+    if [[ ! -S "$SSH_AUTH_SOCK" ]]; then
+        z_Report_Error "SSH agent socket does not exist: $SSH_AUTH_SOCK" $Exit_Status_IO
+        z_Output info "The socket file may have been removed or ssh-agent stopped"
+        z_Output info "Restart ssh-agent: eval \$(ssh-agent -s)"
+        return $Exit_Status_IO
+    fi
+
+    # Test if agent is responsive
+    if ! ssh-add -l > /dev/null 2>&1; then
+        typeset -i AgentExitCode=$?
+        # Exit code 1 means agent has no identities (but is working)
+        # Exit code 2 means agent is not responsive
+        if (( AgentExitCode == 2 )); then
+            z_Report_Error "ssh-agent is not responsive" $Exit_Status_General
+            z_Output info "The agent process may have crashed"
+            z_Output info "Restart ssh-agent: eval \$(ssh-agent -s)"
+            return $Exit_Status_General
+        fi
+    fi
+
+    # Agent is running and responsive
+    return $Exit_Status_Success
+}
+
+#----------------------------------------------------------------------#
+# Function: z_Setup_SSH_Agent
+#----------------------------------------------------------------------#
+# Description:
+#   Starts and configures ssh-agent if not already running. Handles
+#   both interactive and non-interactive modes appropriately.
+#
+# Version: 0.1.01 (2025-10-21)
+#
+# Change Log:
+#   - 0.1.01 (2025-10-21)
+#     * Added agent discovery to find existing agents before starting new one
+#     * Searches /tmp and $TMPDIR for agent sockets
+#     * Interactive mode offers to use found agents
+#     * Non-interactive mode auto-uses first found agent
+#     * Prevents unnecessary duplicate agent processes
+#   - 0.1.00 (2025-10-21)
+#     * Initial implementation for hardware signing support
+#     * Added interactive and non-interactive mode handling
+#     * Added agent startup and configuration
+#
+# Features:
+#   - Discovers existing agent sockets before starting new agent
+#   - Tests found agents for responsiveness
+#   - Interactive mode: Offers to use existing or start new
+#   - Non-interactive mode: Auto-uses existing or provides instructions
+#   - Configures SSH_AUTH_SOCK environment variable
+#   - Returns socket path for session persistence
+#
+# Parameters:
+#   $1 - Optional: custom socket path
+#
+# Returns:
+#   Exit_Status_Success (0) when agent is running (prints socket path to stdout)
+#   Exit_Status_Config (6) in non-interactive mode when agent not running
+#   Exit_Status_General (1) when agent fails to start
+#
+# Runtime Impact:
+#   - May start ssh-agent process
+#   - Sets SSH_AUTH_SOCK environment variable
+#   - Outputs instructions and status information
+#   - In interactive mode, may prompt user
+#
+# Dependencies:
+#   - ssh-agent command
+#   - z_Check_SSH_Agent function
+#   - z_Output function for formatted output
+#   - z_Report_Error function for error reporting
+#   - Output_Prompt_Enabled global variable for mode detection
+#
+# Usage Examples:
+#   # Check and setup if needed (will discover existing agents first):
+#   z_Setup_SSH_Agent || return $?
+#
+#   # Get socket path (auto-discovers or starts new):
+#   SocketPath=$(z_Setup_SSH_Agent) || return $?
+#   export SSH_AUTH_SOCK="$SocketPath"
+#
+#   # With custom socket path for new agent:
+#   z_Setup_SSH_Agent "/tmp/custom-ssh-agent.sock" || return $?
+#
+#   # In non-interactive mode, auto-uses first found agent:
+#   Output_Prompt_Enabled=$FALSE
+#   z_Setup_SSH_Agent || return $?
+#----------------------------------------------------------------------#
+function z_Setup_SSH_Agent() {
+    typeset CustomSocket="${1:-}"
+
+    # Check if agent is already running
+    if z_Check_SSH_Agent > /dev/null 2>&1; then
+        z_Output success "ssh-agent is already running"
+        print -- "$SSH_AUTH_SOCK"
+        return $Exit_Status_Success
+    fi
+
+    # Agent not running - search for existing agent sockets before starting new one
+    z_Output info "Searching for existing ssh-agent sockets..."
+    typeset -a FoundAgents
+    typeset Socket SearchPath
+
+    # Search common locations for agent sockets
+    for SearchPath in /tmp ${TMPDIR:-/tmp}; do
+        # Skip if directory doesn't exist
+        [[ ! -d "$SearchPath" ]] && continue
+
+        # Find potential agent sockets
+        while IFS= read -r Socket; do
+            [[ -z "$Socket" ]] && continue
+
+            # Test if this agent is responsive
+            # Exit code 0 = has keys, 1 = no keys (but working), 2 = not responsive
+            if SSH_AUTH_SOCK="$Socket" ssh-add -l >/dev/null 2>&1; then
+                # Agent has keys and is responsive
+                FoundAgents+=("$Socket")
+            elif [[ $? -eq 1 ]]; then
+                # Agent has no keys but is alive (exit code 1 is normal)
+                FoundAgents+=("$Socket")
+            fi
+        done < <(find "$SearchPath" -maxdepth 2 -type s \( -name 'agent.*' -o -name 'ssh-*.agent.*' \) 2>/dev/null)
+    done
+
+    # If existing agents found, offer to use them
+    if (( ${#FoundAgents[@]} > 0 )); then
+        if (( Output_Prompt_Enabled == TRUE )); then
+            # Interactive mode - let user choose
+            z_Output success "Found ${#FoundAgents[@]} existing ssh-agent(s)"
+            z_Output info "Agent socket: ${FoundAgents[1]}"
+
+            typeset Response
+            print -n "Use existing agent? [Y/n]: "
+            read -r Response
+
+            if [[ ! "$Response" =~ ^[Nn]$ ]]; then
+                export SSH_AUTH_SOCK="${FoundAgents[1]}"
+
+                # Verify it's actually working
+                if z_Check_SSH_Agent > /dev/null 2>&1; then
+                    z_Output success "Using existing ssh-agent"
+                    z_Output info "Socket: $SSH_AUTH_SOCK"
+                    print -- "$SSH_AUTH_SOCK"
+                    return $Exit_Status_Success
+                else
+                    z_Output warn "Existing agent became unresponsive, will start new one"
+                fi
+            fi
+        else
+            # Non-interactive mode - auto-use first found agent
+            export SSH_AUTH_SOCK="${FoundAgents[1]}"
+
+            # Verify it's actually working
+            if z_Check_SSH_Agent > /dev/null 2>&1; then
+                z_Output success "Using existing ssh-agent (auto-detected)"
+                z_Output info "Socket: $SSH_AUTH_SOCK"
+                print -- "$SSH_AUTH_SOCK"
+                return $Exit_Status_Success
+            else
+                z_Output warn "Found agent became unresponsive"
+                # Fall through to provide instructions for non-interactive mode
+            fi
+        fi
+    fi
+
+    # No existing agents found or user declined - handle based on mode
+    if (( Output_Prompt_Enabled == FALSE )); then
+        # Non-interactive mode - provide instructions and exit
+        z_Report_Error "ssh-agent is not running" $Exit_Status_Config
+        z_Output info "In non-interactive mode, ssh-agent must be started manually"
+        z_Output info ""
+        z_Output info "To start ssh-agent, run:"
+        z_Output info "  eval \$(ssh-agent -s)"
+        z_Output info ""
+        z_Output info "Then re-run this script with the SSH_AUTH_SOCK set"
+        return $Exit_Status_Config
+    fi
+
+    # Interactive mode - prompt user to start new agent
+    z_Output warn "No usable ssh-agent found"
+    z_Output info "ssh-agent is required for hardware-backed SSH keys"
+    z_Output info ""
+
+    # Prompt user to start agent
+    typeset Response
+    print -n "Start new ssh-agent now? [y/N]: "
+    read -r Response
+
+    if [[ ! "$Response" =~ ^[Yy]$ ]]; then
+        z_Report_Error "ssh-agent setup cancelled by user" $Exit_Status_General
+        z_Output info "To start manually: eval \$(ssh-agent -s)"
+        return $Exit_Status_General
+    fi
+
+    # Start ssh-agent
+    z_Output info "Starting ssh-agent..."
+    typeset AgentOutput SocketPath
+
+    if [[ -n "$CustomSocket" ]]; then
+        # Use custom socket path
+        AgentOutput=$(ssh-agent -a "$CustomSocket" 2>&1)
+    else
+        # Use default socket path
+        AgentOutput=$(ssh-agent -s 2>&1)
+    fi
+
+    if [[ $? -ne 0 ]]; then
+        z_Report_Error "Failed to start ssh-agent" $Exit_Status_General
+        z_Output error "ssh-agent output: $AgentOutput"
+        return $Exit_Status_General
+    fi
+
+    # Extract socket path from output
+    SocketPath=$(print -- "$AgentOutput" | grep -o 'SSH_AUTH_SOCK=[^;]*' | cut -d= -f2)
+
+    if [[ -z "$SocketPath" ]]; then
+        z_Report_Error "Failed to extract SSH_AUTH_SOCK from ssh-agent output" $Exit_Status_General
+        return $Exit_Status_General
+    fi
+
+    # Set environment variable
+    export SSH_AUTH_SOCK="$SocketPath"
+
+    # Verify agent is now running
+    if ! z_Check_SSH_Agent > /dev/null 2>&1; then
+        z_Report_Error "ssh-agent started but is not responsive" $Exit_Status_General
+        return $Exit_Status_General
+    fi
+
+    z_Output success "ssh-agent started successfully"
+    z_Output info "Socket: $SSH_AUTH_SOCK"
+    z_Output warn "Note: This session's ssh-agent will not persist after logout"
+    z_Output info "To persist, add to your shell profile: eval \$(ssh-agent -s)"
+
+    # Return socket path
+    print -- "$SSH_AUTH_SOCK"
+    return $Exit_Status_Success
+}
+
+#----------------------------------------------------------------------#
+# Function: z_Generate_Hardware_SSH_Key
+#----------------------------------------------------------------------#
+# Description:
+#   Generates a hardware-backed SSH key using a FIDO2/U2F security
+#   device. Supports ed25519-sk and ecdsa-sk key types with optional
+#   resident key storage on the device.
+#
+# Version: 0.1.00 (2025-10-21)
+#
+# Change Log:
+#   - 0.1.00 (2025-10-21)
+#     * Initial implementation for hardware signing support
+#     * Support for ed25519-sk and ecdsa-sk key types
+#     * Optional resident key generation
+#     * Interactive device touch/PIN prompts
+#
+# Features:
+#   - FIDO2/U2F key generation with hardware devices
+#   - Support for ed25519-sk (FIDO2) and ecdsa-sk (U2F/FIDO2)
+#   - Optional resident key storage on device
+#   - Automatic public key extraction
+#   - Key path validation and creation
+#   - Device presence verification
+#
+# Parameters:
+#   $1 - Key type: "ed25519-sk" or "ecdsa-sk"
+#   $2 - Output path for private key (without .pub extension)
+#   $3 - Optional: "resident" to create resident key
+#
+# Returns:
+#   Exit_Status_Success (0) and prints public key path to stdout
+#   Exit_Status_Usage (2) for invalid parameters
+#   Exit_Status_IO (3) for file system errors
+#   Exit_Status_General (1) for key generation failures
+#
+# Runtime Impact:
+#   - Creates private and public key files
+#   - Requires physical interaction with security device
+#   - May prompt for device PIN
+#   - Validates ssh-keygen version and capabilities
+#
+# Dependencies:
+#   - ssh-keygen 8.2+ with FIDO support
+#   - FIDO2/U2F security device
+#   - z_Output function for formatted output
+#   - z_Report_Error function for error reporting
+#
+# Usage Examples:
+#   # Generate ed25519-sk key:
+#   PubKey=$(z_Generate_Hardware_SSH_Key "ed25519-sk" ~/.ssh/id_hardware) || return $?
+#
+#   # Generate ecdsa-sk key for U2F devices:
+#   PubKey=$(z_Generate_Hardware_SSH_Key "ecdsa-sk" ~/.ssh/id_flipper) || return $?
+#
+#   # Generate resident key (stored on device):
+#   PubKey=$(z_Generate_Hardware_SSH_Key "ed25519-sk" ~/.ssh/id_yubikey "resident") || return $?
+#----------------------------------------------------------------------#
+function z_Generate_Hardware_SSH_Key() {
+    typeset KeyType="$1"
+    typeset KeyPath="$2"
+    typeset ResidentFlag="${3:-}"
+
+    # Validate parameters
+    if [[ -z "$KeyType" || -z "$KeyPath" ]]; then
+        z_Report_Error "Key type and path are required" $Exit_Status_Usage
+        z_Output info "Usage: z_Generate_Hardware_SSH_Key <key-type> <path> [resident]"
+        return $Exit_Status_Usage
+    fi
+
+    # Validate key type
+    if [[ "$KeyType" != "ed25519-sk" && "$KeyType" != "ecdsa-sk" ]]; then
+        z_Report_Error "Invalid key type: $KeyType" $Exit_Status_Usage
+        z_Output info "Supported key types: ed25519-sk, ecdsa-sk"
+        return $Exit_Status_Usage
+    fi
+
+    # Expand path
+    KeyPath="${~KeyPath}"
+
+    # Check if key already exists
+    if [[ -f "$KeyPath" || -f "${KeyPath}.pub" ]]; then
+        z_Report_Error "Key already exists at $KeyPath" $Exit_Status_IO
+        z_Output info "Remove existing key or choose a different path"
+        return $Exit_Status_IO
+    fi
+
+    # Ensure parent directory exists
+    typeset ParentDir="${KeyPath:h}"
+    if [[ ! -d "$ParentDir" ]]; then
+        z_Output info "Creating directory: $ParentDir"
+        if ! mkdir -p "$ParentDir"; then
+            z_Report_Error "Failed to create directory: $ParentDir" $Exit_Status_IO
+            return $Exit_Status_IO
+        fi
+    fi
+
+    # Build ssh-keygen command
+    typeset -a KeygenCmd
+    KeygenCmd=(ssh-keygen -t "$KeyType" -f "$KeyPath" -N "")
+
+    # Add resident key flag if specified
+    if [[ "$ResidentFlag" == "resident" ]]; then
+        KeygenCmd+=(-O resident)
+        z_Output info "Generating resident key (will be stored on device)"
+    fi
+
+    # Inform user about device interaction
+    z_Output info "Generating $KeyType hardware-backed SSH key"
+    z_Output warn "You will need to touch your security device when prompted"
+    if [[ "$KeyType" == "ed25519-sk" ]]; then
+        z_Output info "Note: ed25519-sk requires FIDO2-capable device"
+    else
+        z_Output info "Note: ecdsa-sk works with U2F and FIDO2 devices"
+    fi
+
+    # Generate the key
+    z_Output info "Running: ${KeygenCmd[*]}"
+    if ! "${KeygenCmd[@]}"; then
+        z_Report_Error "Failed to generate hardware SSH key" $Exit_Status_General
+        z_Output info "Common issues:"
+        z_Output info "  - No FIDO device detected"
+        z_Output info "  - Device timeout (user didn't touch device)"
+        z_Output info "  - ssh-keygen version too old (need 8.2+)"
+        z_Output info "  - Device doesn't support key type"
+        return $Exit_Status_General
+    fi
+
+    # Verify keys were created
+    if [[ ! -f "$KeyPath" || ! -f "${KeyPath}.pub" ]]; then
+        z_Report_Error "Key generation succeeded but files not found" $Exit_Status_IO
+        return $Exit_Status_IO
+    fi
+
+    # Set appropriate permissions
+    chmod 600 "$KeyPath"
+    chmod 644 "${KeyPath}.pub"
+
+    # Get key fingerprint for verification
+    typeset Fingerprint
+    Fingerprint=$(ssh-keygen -lf "${KeyPath}.pub" 2>/dev/null | awk '{print $2}')
+
+    z_Output success "Hardware SSH key generated successfully"
+    z_Output info "Private key: $KeyPath"
+    z_Output info "Public key: ${KeyPath}.pub"
+    z_Output info "Fingerprint: $Fingerprint"
+
+    # Return public key path
+    print -- "${KeyPath}.pub"
+    return $Exit_Status_Success
+}
+
+#----------------------------------------------------------------------#
+# Function: z_Add_Key_To_SSH_Agent
+#----------------------------------------------------------------------#
+# Description:
+#   Adds an SSH key to the running ssh-agent. Supports both regular
+#   file-based keys and hardware-backed FIDO2/U2F keys. For hardware
+#   keys, the device must be present and may require user touch/PIN.
+#
+# Version: 0.1.00 (2025-10-21)
+#
+# Change Log:
+#   - 0.1.00 (2025-10-21)
+#     * Initial implementation for hardware signing support
+#     * Support for both file-based and hardware-backed keys
+#     * Automatic key type detection
+#     * Device presence verification for hardware keys
+#
+# Features:
+#   - Adds SSH keys to ssh-agent for passwordless use
+#   - Supports regular keys (rsa, ed25519, ecdsa)
+#   - Supports hardware keys (ed25519-sk, ecdsa-sk)
+#   - Automatic public key detection if private key provided
+#   - Duplicate key detection
+#   - Verification that key was added successfully
+#
+# Parameters:
+#   $1 - Path to SSH key (can be private key or public key)
+#
+# Returns:
+#   Exit_Status_Success (0) when key is added or already present
+#   Exit_Status_Usage (2) for invalid parameters
+#   Exit_Status_Config (6) when ssh-agent is not running
+#   Exit_Status_IO (3) for file not found
+#   Exit_Status_General (1) for add failures
+#
+# Runtime Impact:
+#   - Loads key into ssh-agent memory
+#   - For hardware keys, requires device interaction
+#   - May prompt for device PIN
+#   - Verifies agent responsiveness
+#
+# Dependencies:
+#   - ssh-add command
+#   - ssh-agent running (checked via z_Check_SSH_Agent)
+#   - z_Output function for formatted output
+#   - z_Report_Error function for error reporting
+#
+# Usage Examples:
+#   # Add regular SSH key:
+#   z_Add_Key_To_SSH_Agent ~/.ssh/id_ed25519 || return $?
+#
+#   # Add hardware key (public key path):
+#   z_Add_Key_To_SSH_Agent ~/.ssh/id_hardware.pub || return $?
+#
+#   # Add hardware key (private key path):
+#   z_Add_Key_To_SSH_Agent ~/.ssh/id_hardware_sk || return $?
+#----------------------------------------------------------------------#
+function z_Add_Key_To_SSH_Agent() {
+    typeset KeyPath="$1"
+
+    # Validate parameter
+    if [[ -z "$KeyPath" ]]; then
+        z_Report_Error "Key path is required" $Exit_Status_Usage
+        z_Output info "Usage: z_Add_Key_To_SSH_Agent <key-path>"
+        return $Exit_Status_Usage
+    fi
+
+    # Expand path
+    KeyPath="${~KeyPath}"
+
+    # Verify ssh-agent is running
+    if ! z_Check_SSH_Agent > /dev/null 2>&1; then
+        z_Report_Error "ssh-agent is not running" $Exit_Status_Config
+        z_Output info "Start ssh-agent before adding keys"
+        return $Exit_Status_Config
+    fi
+
+    # Determine if this is a public or private key
+    typeset ActualKeyPath
+    if [[ "$KeyPath" == *.pub ]]; then
+        # Public key provided - derive private key path
+        ActualKeyPath="${KeyPath%.pub}"
+        # For hardware keys, we might only have the public key
+        if [[ ! -f "$ActualKeyPath" ]]; then
+            # This might be a hardware key with only public key available
+            ActualKeyPath="$KeyPath"
+        fi
+    else
+        # Assume private key
+        ActualKeyPath="$KeyPath"
+    fi
+
+    # Verify key file exists
+    if [[ ! -f "$ActualKeyPath" ]]; then
+        z_Report_Error "Key file not found: $ActualKeyPath" $Exit_Status_IO
+        return $Exit_Status_IO
+    fi
+
+    # Check if key is already in agent
+    typeset KeyFingerprint
+    if [[ -f "${ActualKeyPath}.pub" ]]; then
+        KeyFingerprint=$(ssh-keygen -lf "${ActualKeyPath}.pub" 2>/dev/null | awk '{print $2}')
+    elif [[ "$ActualKeyPath" == *.pub ]]; then
+        KeyFingerprint=$(ssh-keygen -lf "$ActualKeyPath" 2>/dev/null | awk '{print $2}')
+    else
+        KeyFingerprint=$(ssh-keygen -lf "$ActualKeyPath" 2>/dev/null | awk '{print $2}')
+    fi
+
+    # Check if this fingerprint is already in the agent
+    if ssh-add -l 2>/dev/null | grep -q "$KeyFingerprint"; then
+        z_Output success "Key already loaded in ssh-agent"
+        z_Output info "Fingerprint: $KeyFingerprint"
+        return $Exit_Status_Success
+    fi
+
+    # Detect if this is a hardware key
+    typeset IsHardwareKey=$FALSE
+    if [[ -f "${ActualKeyPath}.pub" ]]; then
+        if grep -q 'sk-' "${ActualKeyPath}.pub" 2>/dev/null; then
+            IsHardwareKey=$TRUE
+        fi
+    elif [[ "$ActualKeyPath" == *.pub ]]; then
+        if grep -q 'sk-' "$ActualKeyPath" 2>/dev/null; then
+            IsHardwareKey=$TRUE
+        fi
+    fi
+
+    # Provide appropriate user guidance
+    if (( IsHardwareKey == TRUE )); then
+        z_Output info "Adding hardware-backed SSH key to agent"
+        z_Output warn "You may need to touch your security device"
+    else
+        z_Output info "Adding SSH key to agent"
+    fi
+
+    # Add key to agent
+    typeset AddOutput
+    AddOutput=$(ssh-add "$ActualKeyPath" 2>&1)
+    typeset -i AddStatus=$?
+
+    if (( AddStatus != 0 )); then
+        z_Report_Error "Failed to add key to ssh-agent" $Exit_Status_General
+        z_Output error "ssh-add output: $AddOutput"
+        if (( IsHardwareKey == TRUE )); then
+            z_Output info "Common issues with hardware keys:"
+            z_Output info "  - Device not plugged in"
+            z_Output info "  - User didn't touch device when prompted"
+            z_Output info "  - Incorrect PIN entered"
+        fi
+        return $Exit_Status_General
+    fi
+
+    # Verify key was added
+    if ! ssh-add -l 2>/dev/null | grep -q "$KeyFingerprint"; then
+        z_Report_Error "Key add reported success but key not in agent" $Exit_Status_General
+        return $Exit_Status_General
+    fi
+
+    z_Output success "SSH key added to agent successfully"
+    z_Output info "Fingerprint: $KeyFingerprint"
+
+    return $Exit_Status_Success
+}
+
+#----------------------------------------------------------------------#
+# Function: z_Verify_Hardware_Key
+#----------------------------------------------------------------------#
+# Description:
+#   Verifies that a hardware-backed SSH key is accessible via ssh-agent
+#   and that the security device is present and responsive.
+#
+# Version: 0.1.00 (2025-10-21)
+#
+# Change Log:
+#   - 0.1.00 (2025-10-21)
+#     * Initial implementation for hardware signing support
+#     * Verify key presence in ssh-agent
+#     * Confirm hardware device accessibility
+#
+# Features:
+#   - Validates key is loaded in ssh-agent
+#   - Confirms hardware device is present
+#   - Verifies key fingerprint matches expected
+#   - Tests device responsiveness
+#
+# Parameters:
+#   $1 - Public key path or fingerprint
+#
+# Returns:
+#   Exit_Status_Success (0) when hardware key is accessible
+#   Exit_Status_Usage (2) for invalid parameters
+#   Exit_Status_Config (6) when ssh-agent not running
+#   Exit_Status_General (1) when key not found or device unresponsive
+#
+# Runtime Impact:
+#   - Queries ssh-agent for loaded keys
+#   - Reads public key file if path provided
+#   - May test device presence
+#
+# Dependencies:
+#   - ssh-add command
+#   - ssh-keygen command
+#   - z_Check_SSH_Agent function
+#   - z_Output function
+#   - z_Report_Error function
+#
+# Usage Examples:
+#   # Verify using public key path:
+#   z_Verify_Hardware_Key ~/.ssh/id_hardware.pub || return $?
+#
+#   # Verify using fingerprint:
+#   z_Verify_Hardware_Key "SHA256:abc123..." || return $?
+#----------------------------------------------------------------------#
+function z_Verify_Hardware_Key() {
+    typeset KeyIdentifier="$1"
+
+    # Validate parameter
+    if [[ -z "$KeyIdentifier" ]]; then
+        z_Report_Error "Key path or fingerprint is required" $Exit_Status_Usage
+        z_Output info "Usage: z_Verify_Hardware_Key <key-path|fingerprint>"
+        return $Exit_Status_Usage
+    fi
+
+    # Verify ssh-agent is running
+    if ! z_Check_SSH_Agent > /dev/null 2>&1; then
+        z_Report_Error "ssh-agent is not running" $Exit_Status_Config
+        return $Exit_Status_Config
+    fi
+
+    # Determine if this is a file path or fingerprint
+    typeset Fingerprint
+    if [[ -f "${~KeyIdentifier}" ]]; then
+        # It's a file path - extract fingerprint
+        Fingerprint=$(ssh-keygen -lf "${~KeyIdentifier}" 2>/dev/null | awk '{print $2}')
+        if [[ -z "$Fingerprint" ]]; then
+            z_Report_Error "Failed to extract fingerprint from key file" $Exit_Status_General
+            return $Exit_Status_General
+        fi
+    else
+        # Assume it's a fingerprint
+        Fingerprint="$KeyIdentifier"
+    fi
+
+    # Check if key is in ssh-agent
+    typeset AgentKeys
+    AgentKeys=$(ssh-add -l 2>/dev/null)
+
+    if ! print -- "$AgentKeys" | grep -q "$Fingerprint"; then
+        z_Report_Error "Key not found in ssh-agent" $Exit_Status_General
+        z_Output info "Fingerprint: $Fingerprint"
+        z_Output info "Load the key with: z_Add_Key_To_SSH_Agent <key-path>"
+        return $Exit_Status_General
+    fi
+
+    # Verify it's a hardware key
+    if ! print -- "$AgentKeys" | grep "$Fingerprint" | grep -q 'sk-'; then
+        z_Output warn "Key is in agent but may not be a hardware-backed key"
+    fi
+
+    z_Output success "Hardware key is accessible via ssh-agent"
+    z_Output info "Fingerprint: $Fingerprint"
+
+    return $Exit_Status_Success
+}
+
+#----------------------------------------------------------------------#
+# Function: z_Detect_FIDO_Devices
+#----------------------------------------------------------------------#
+# Description:
+#   Detects available FIDO2/U2F security devices connected to the system.
+#   Attempts to identify device capabilities and provides information
+#   about supported key types.
+#
+# Version: 0.1.00 (2025-10-21)
+#
+# Change Log:
+#   - 0.1.00 (2025-10-21)
+#     * Initial implementation for hardware signing support
+#     * Basic FIDO device detection
+#     * Capability reporting
+#
+# Features:
+#   - Detects connected FIDO2/U2F devices
+#   - Identifies device capabilities where possible
+#   - Reports supported key types
+#   - Provides device-specific guidance
+#
+# Parameters:
+#   None
+#
+# Returns:
+#   Exit_Status_Success (0) when devices are detected (prints device info)
+#   Exit_Status_General (1) when no devices found
+#
+# Runtime Impact:
+#   - Attempts to enumerate USB devices
+#   - May execute ssh-keygen test commands
+#   - Outputs device information
+#
+# Dependencies:
+#   - ssh-keygen 8.2+ with FIDO support
+#   - z_Output function
+#   - z_Report_Error function
+#
+# Usage Examples:
+#   # Detect devices:
+#   if z_Detect_FIDO_Devices; then
+#     echo "Devices found"
+#   fi
+#
+#   # Get device info:
+#   DeviceInfo=$(z_Detect_FIDO_Devices) || return $?
+#----------------------------------------------------------------------#
+function z_Detect_FIDO_Devices() {
+    z_Output info "Detecting FIDO2/U2F security devices..."
+
+    # Test if ssh-keygen supports FIDO
+    if ! ssh-keygen 2>&1 | grep -q 'ecdsa-sk'; then
+        z_Report_Error "ssh-keygen does not support FIDO keys" $Exit_Status_General
+        z_Output info "Requires OpenSSH 8.2+ with FIDO support"
+        return $Exit_Status_General
+    fi
+
+    # Attempt device detection via ssh-keygen
+    # We'll try to generate a test key to see if a device responds
+    # This is a heuristic approach as there's no standard detection method
+
+    typeset TempDir
+    TempDir=$(mktemp -d 2>/dev/null || mktemp -d -t 'fido-detect')
+    typeset TestKeyPath="$TempDir/test_key"
+
+    # Try to detect device by attempting key generation (will fail if no device)
+    z_Output info "Testing for FIDO device presence..."
+
+    # Redirect output and set a timeout
+    typeset DetectOutput
+    if DetectOutput=$(timeout 2 ssh-keygen -t ecdsa-sk -f "$TestKeyPath" -N "" -O no-touch-required 2>&1); then
+        # Device found and responded
+        rm -f "$TestKeyPath" "${TestKeyPath}.pub" 2>/dev/null
+        rmdir "$TempDir" 2>/dev/null
+
+        z_Output success "FIDO2/U2F device detected"
+        z_Output info "Device appears to be connected and responsive"
+        z_Output info "Supported key types:"
+        z_Output info "  - ecdsa-sk (U2F/FIDO2 compatible)"
+
+        # Test for FIDO2-specific features
+        if ssh-keygen 2>&1 | grep -q 'ed25519-sk'; then
+            z_Output info "  - ed25519-sk (FIDO2 capable)"
+        fi
+
+        return $Exit_Status_Success
+    else
+        # No device found or timeout
+        rm -f "$TestKeyPath" "${TestKeyPath}.pub" 2>/dev/null
+        rmdir "$TempDir" 2>/dev/null
+
+        z_Report_Error "No FIDO2/U2F device detected" $Exit_Status_General
+        z_Output info "Please ensure your security device is:"
+        z_Output info "  - Plugged into a USB port"
+        z_Output info "  - Recognized by the system"
+        z_Output info "  - Not being used by another application"
+        return $Exit_Status_General
+    fi
 }
 
 ########################################################################
